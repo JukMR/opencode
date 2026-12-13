@@ -91,8 +91,19 @@ describe("web UI", () => {
         }),
       )
       expect(redirect.status).toBe(302)
-      const cookie = (redirect.headers.get("set-cookie") ?? "").split(";")[0]
-      const authorized = yield* Effect.promise(() => fetch(new URL("/api/info", origin), { headers: { cookie } }))
+      expect(redirect.headers.get("location")).toBe(`/#pair=${encodeURIComponent(pairing.code)}`)
+      expect(redirect.headers.get("cache-control")).toBe("no-store")
+      expect(redirect.headers.get("set-cookie")).toBeNull()
+      const redeemed = yield* Effect.promise(() =>
+        fetch(new URL(`/auth/connect/${pairing.code}`, origin), {
+          headers: { accept: "application/json" },
+        }).then((response) => response.json() as Promise<{ token: string }>),
+      )
+      const authorized = yield* Effect.promise(() =>
+        fetch(new URL("/api/info", origin), {
+          headers: { authorization: `Basic ${btoa(`opencode:${redeemed.token}`)}` },
+        }),
+      )
       expect(authorized.status).toBe(200)
       yield* Effect.promise(() => authorized.arrayBuffer())
     }).pipe(Effect.provide(NodeFileSystem.layer)),
@@ -194,19 +205,42 @@ describe("web UI", () => {
           expect(missing.status).toBe(404)
           expect(yield* Effect.promise(() => missing.text())).toBe("")
 
-          yield* Effect.forEach(["/_assets/old.js", "/_assets/old.css", "/_assets/missing"], (pathname) =>
-            Effect.gen(function* () {
-              const missing = yield* Effect.promise(() => fetch(`${origin}${pathname}`))
-              expect(missing.status).toBe(404)
-              expect(missing.headers.get("cache-control")).toBe("no-store")
-              expect(yield* Effect.promise(() => missing.text())).toBe("")
-            }),
+          yield* Effect.forEach(
+            [
+              "/_assets/old.js",
+              "/_assets/old.css",
+              "/_assets/missing",
+              "/fonts/missing.woff2",
+              "/i18n/zz.json",
+              "/spell/en_US.dic",
+              "/sounds/done.wav",
+              "/snippets/helper.js",
+              "/app.js",
+              "/app_bg.wasm",
+              "/boot.js",
+              "/boot-auth.js",
+            ],
+            (pathname) =>
+              Effect.gen(function* () {
+                const missing = yield* Effect.promise(() => fetch(`${origin}${pathname}`))
+                expect(missing.status).toBe(404)
+                expect(missing.headers.get("cache-control")).toBe("no-store")
+                expect(yield* Effect.promise(() => missing.text())).toBe("")
+              }),
           )
 
           const script = yield* Effect.promise(() => fetch(`${origin}/_assets/app.js`))
           expect(yield* Effect.promise(() => script.text())).toBe("console.log('embedded')")
           expect(script.headers.get("content-type")).toContain("javascript")
-          expect(script.headers.get("cache-control")).toBe("public, max-age=31536000, immutable")
+          expect(script.headers.get("cache-control")).toBe("no-cache")
+          const etag = script.headers.get("etag")
+          expect(etag).toMatch(/^"[A-Za-z0-9_-]+"$/)
+
+          const revalidated = yield* Effect.promise(() =>
+            fetch(`${origin}/_assets/app.js`, { headers: { "if-none-match": etag! } }),
+          )
+          expect(revalidated.status).toBe(304)
+          expect(revalidated.headers.get("etag")).toBe(etag)
 
           const worker = yield* Effect.promise(() => fetch(`${origin}/sw.js`))
           expect(worker.headers.get("cache-control")).toBe("no-cache")

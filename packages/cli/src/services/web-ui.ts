@@ -12,6 +12,7 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
   const assets = options?.assets
     ? Effect.succeed({ files: options.assets, brotli: options.brotli })
     : yield* Effect.cached(load().pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)))
+  const etags = new Map<string, string>()
   return <E, R>(api: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
     Effect.gen(function* () {
       const request = yield* HttpServerRequest.HttpServerRequest
@@ -28,7 +29,7 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
         return yield* api.pipe(
           Effect.catchIf(isRouteNotFound, () => Effect.succeed(HttpServerResponse.empty({ status: 404 }))),
         )
-      return yield* assets.pipe(Effect.flatMap((loaded) => serveUI(request, url, loaded.files, loaded.brotli)))
+      return yield* assets.pipe(Effect.flatMap((loaded) => serveUI(request, url, loaded.files, loaded.brotli, etags)))
     })
 })
 
@@ -37,13 +38,14 @@ function serveUI(
   url: URL,
   assets: AssetMap,
   brotli: BrotliMap | undefined,
+  etags: Map<string, string>,
 ) {
   const key = url.pathname.replace(/^\//, "")
   // A browser that takes brotli gets the embedded bytes as they are, so the server decompresses nothing. The HTML stays
-  // decoded, because its CSP hashes the inline theme script.
+  // decoded so CSP inspection (if any) can read the document directly.
   const encoded = key !== "index.html" && acceptsBrotli(request.headers["accept-encoding"]) ? brotli?.[key] : undefined
   const requested = encoded ?? assets[key]
-  if ((key.startsWith("_assets/") || key.startsWith("icons/")) && requested === undefined)
+  if (isStaticAssetPath(key) && requested === undefined)
     return Effect.succeed(HttpServerResponse.empty({ status: 404, headers: { "cache-control": "no-store" } }))
   const name = requested !== undefined ? key : "index.html"
   const file = requested ?? assets["index.html"]
@@ -51,10 +53,12 @@ function serveUI(
   if (request.method !== "GET" && request.method !== "HEAD")
     return Effect.succeed(HttpServerResponse.empty({ status: 405 }))
   const html = name === "index.html"
-  const revalidate = html || name === "sw.js" || name === "registerSW.js"
+  const etag = etagFor(etags, name, file, encoded !== undefined)
   const headers = {
-    "content-type": FSUtil.mimeType(name),
-    "cache-control": revalidate ? "no-cache" : "public, max-age=31536000, immutable",
+    "content-type": contentType(name),
+    // Rune Web filenames are unhashed (app.js, app_bg.wasm, boot*.js), so every response revalidates via ETag.
+    "cache-control": "no-cache",
+    etag,
     "content-security-policy": html
       ? cspForHtml(typeof file === "string" ? file : Buffer.from(file).toString())
       : csp(),
@@ -62,11 +66,63 @@ function serveUI(
     ...(!html && brotli?.[name] !== undefined ? { vary: "accept-encoding" } : {}),
     ...(encoded ? { "content-encoding": "br" } : {}),
   }
+  if (matchesIfNoneMatch(request.headers["if-none-match"], etag))
+    return Effect.succeed(HttpServerResponse.empty({ status: 304, headers }))
   return Effect.succeed(
     request.method === "HEAD"
       ? HttpServerResponse.empty({ status: 200, headers })
       : HttpServerResponse.raw(file, { headers, contentType: headers["content-type"] }),
   )
+}
+
+function isStaticAssetPath(key: string) {
+  return (
+    key.startsWith("_assets/") ||
+    key.startsWith("icons/") ||
+    key.startsWith("fonts/") ||
+    key.startsWith("i18n/") ||
+    key.startsWith("spell/") ||
+    key.startsWith("sounds/") ||
+    key.startsWith("snippets/") ||
+    key.startsWith("math/") ||
+    key === "app.js" ||
+    key === "app_bg.wasm" ||
+    key === "highlights.wasm" ||
+    key === "mermaid.wasm" ||
+    key === "spell.wasm" ||
+    /^boot[^/]*\.js$/.test(key)
+  )
+}
+
+function contentType(name: string) {
+  if (name.endsWith(".svg.body")) return "image/svg+xml; charset=utf-8"
+  if (name.endsWith(".dic") || name.endsWith(".aff")) return "text/plain; charset=utf-8"
+  return FSUtil.mimeType(name)
+}
+
+function etagFor(cache: Map<string, string>, name: string, file: string | Uint8Array, brotli: boolean) {
+  const cacheKey = `${name}\0${brotli ? "br" : "raw"}`
+  const cached = cache.get(cacheKey)
+  if (cached !== undefined) return cached
+  const digest = createHash("sha256").update(file).digest("base64url").slice(0, 16)
+  const tag = `"${digest}${brotli ? "-br" : ""}"`
+  cache.set(cacheKey, tag)
+  return tag
+}
+
+function stripWeak(tag: string) {
+  return tag.startsWith("W/") ? tag.slice(2) : tag
+}
+
+function matchesIfNoneMatch(header: string | undefined, etag: string) {
+  if (!header) return false
+  const trimmed = header.trim()
+  if (trimmed === "*") return true
+  const target = stripWeak(etag)
+  for (const match of trimmed.matchAll(/(?:W\/)?"[^"]*"/g)) {
+    if (stripWeak(match[0]) === target) return true
+  }
+  return false
 }
 
 function acceptsBrotli(header: string | undefined) {
@@ -80,8 +136,7 @@ function isRouteNotFound(error: unknown) {
   return error instanceof HttpServerError.HttpServerError && error.reason._tag === "RouteNotFound"
 }
 
-// qr-scanner decodes in a worker it creates from a blob: URL whenever the browser has no BarcodeDetector (Safari, desktop
-// Chrome on Windows and Linux). Without worker-src that worker falls under script-src 'self' and never starts.
+// Rune Web compiles Wasm (`'wasm-unsafe-eval'`) and runs warming / QR workers from blob: URLs (`worker-src 'self' blob:`).
 // Artifact previews render HTML and PDF files from blob: URLs; without frame-src and object-src they fall back to
 // default-src 'self' and are blocked. On password-protected servers media elements cannot carry the Authorization
 // header, so video and audio load through the authenticated API into blob: URLs and need media-src blob:.
