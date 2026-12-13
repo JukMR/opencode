@@ -5,6 +5,7 @@ name: check-desktop
 # shared contract changes stay visible without blocking unrelated TypeScript pull requests.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - packages/desktop/**
       - .github/workflows/check-desktop.yml

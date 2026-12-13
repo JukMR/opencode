@@ -7,10 +7,15 @@ import { load, type AssetMap, type BrotliMap } from "../app-assets"
 export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
   readonly assets?: AssetMap
   readonly brotli?: BrotliMap
+  readonly immutable?: boolean
 }) {
   const fileSystem = yield* FileSystem.FileSystem
   const assets = options?.assets
-    ? Effect.succeed({ files: options.assets, brotli: options.brotli })
+    ? Effect.succeed({
+        files: options.assets,
+        brotli: options.brotli,
+        immutable: options.immutable ?? options.brotli !== undefined,
+      })
     : yield* Effect.cached(load().pipe(Effect.provideService(FileSystem.FileSystem, fileSystem)))
   const etags = new Map<string, string>()
   return <E, R>(api: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>) =>
@@ -29,7 +34,11 @@ export const handler = Effect.fn("cli.web-ui.handler")(function* (options?: {
         return yield* api.pipe(
           Effect.catchIf(isRouteNotFound, () => Effect.succeed(HttpServerResponse.empty({ status: 404 }))),
         )
-      return yield* assets.pipe(Effect.flatMap((loaded) => serveUI(request, url, loaded.files, loaded.brotli, etags)))
+      return yield* assets.pipe(
+        Effect.flatMap((loaded) =>
+          serveUI(request, url, loaded.files, loaded.brotli, loaded.immutable ? etags : undefined),
+        ),
+      )
     })
 })
 
@@ -38,7 +47,7 @@ function serveUI(
   url: URL,
   assets: AssetMap,
   brotli: BrotliMap | undefined,
-  etags: Map<string, string>,
+  etags: Map<string, string> | undefined,
 ) {
   const key = url.pathname.replace(/^\//, "")
   // A browser that takes brotli gets the embedded bytes as they are, so the server decompresses nothing. The HTML stays
@@ -75,22 +84,38 @@ function serveUI(
   )
 }
 
+const STATIC_ASSET_PREFIXES = [
+  "_assets/",
+  "assets/",
+  "fonts/",
+  "i18n/",
+  "icons/",
+  "math/",
+  "snippets/",
+  "sounds/",
+  "spell/",
+] as const
+
+const STATIC_ASSET_FILES = new Set([
+  "LICENSE",
+  "THIRD_PARTY_NOTICES.md",
+  "app.js",
+  "app_bg.wasm",
+  "check.js",
+  "highlights.wasm",
+  "manifest.webmanifest",
+  "mermaid.wasm",
+  "spell.wasm",
+  "sw.js",
+  "themes.json",
+  "warm.js",
+])
+
 function isStaticAssetPath(key: string) {
   return (
-    key.startsWith("_assets/") ||
-    key.startsWith("icons/") ||
-    key.startsWith("fonts/") ||
-    key.startsWith("i18n/") ||
-    key.startsWith("spell/") ||
-    key.startsWith("sounds/") ||
-    key.startsWith("snippets/") ||
-    key.startsWith("math/") ||
-    key === "app.js" ||
-    key === "app_bg.wasm" ||
-    key === "highlights.wasm" ||
-    key === "mermaid.wasm" ||
-    key === "spell.wasm" ||
-    /^boot[^/]*\.js$/.test(key)
+    STATIC_ASSET_FILES.has(key) ||
+    /^boot[^/]*\.js$/.test(key) ||
+    STATIC_ASSET_PREFIXES.some((prefix) => key.startsWith(prefix))
   )
 }
 
@@ -100,13 +125,18 @@ function contentType(name: string) {
   return FSUtil.mimeType(name)
 }
 
-function etagFor(cache: Map<string, string>, name: string, file: string | Uint8Array, brotli: boolean) {
+function etagFor(
+  cache: Map<string, string> | undefined,
+  name: string,
+  file: string | Uint8Array,
+  brotli: boolean,
+) {
   const cacheKey = `${name}\0${brotli ? "br" : "raw"}`
-  const cached = cache.get(cacheKey)
+  const cached = cache?.get(cacheKey)
   if (cached !== undefined) return cached
   const digest = createHash("sha256").update(file).digest("base64url").slice(0, 16)
   const tag = `"${digest}${brotli ? "-br" : ""}"`
-  cache.set(cacheKey, tag)
+  cache?.set(cacheKey, tag)
   return tag
 }
 

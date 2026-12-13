@@ -6,15 +6,22 @@ import { AppArchive } from "../src/app-archive"
 import { collectFiles } from "./files"
 
 const DEFAULT_WEB_DIR = path.resolve(import.meta.dirname, "../../desktop/target/web")
+const REQUIRED_WEB_ASSETS = ["index.html", "boot.js", "app.js", "app_bg.wasm"] as const
 
 export async function buildAppArchive(channel: string, _version: string, options?: { skipBuild?: boolean }) {
   if (options?.skipBuild) return AppArchive.encode([])
   const explicit = process.env.OPENCODE_WEB_DIR?.trim()
   const root = explicit ? path.resolve(explicit) : DEFAULT_WEB_DIR
   if (!existsSync(root)) {
-    if (explicit) throw new Error(`OPENCODE_WEB_DIR does not exist: ${root}`)
-    // Pure-TS builds and CI runners without a prebuilt Rune Web Wasm bundle embed an empty archive.
-    return AppArchive.encode([])
+    throw new Error(
+      `Rune Web bundle not found at ${root}. Build packages/desktop/apps/web (cd packages/desktop && pwsh scripts/web.ps1 -NoServe), set OPENCODE_WEB_DIR, or pass --skip-web-ui for a headless build.`,
+    )
+  }
+  const missing = REQUIRED_WEB_ASSETS.filter((asset) => !existsSync(path.join(root, asset)))
+  if (missing.length > 0) {
+    throw new Error(
+      `Rune Web bundle at ${root} is incomplete (missing ${missing.join(", ")}). Rebuild packages/desktop/apps/web or pass --skip-web-ui for a headless build.`,
+    )
   }
   return AppArchive.encode(
     await Promise.all(

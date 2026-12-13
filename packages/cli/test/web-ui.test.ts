@@ -210,15 +210,27 @@ describe("web UI", () => {
               "/_assets/old.js",
               "/_assets/old.css",
               "/_assets/missing",
+              "/assets/anomaly-brush.svg.body",
               "/fonts/missing.woff2",
               "/i18n/zz.json",
+              "/icons/missing.png",
+              "/math/ratex-math.wasm.deflate",
               "/spell/en_US.dic",
               "/sounds/done.wav",
               "/snippets/helper.js",
               "/app.js",
               "/app_bg.wasm",
+              "/highlights.wasm",
+              "/mermaid.wasm",
+              "/spell.wasm",
               "/boot.js",
               "/boot-auth.js",
+              "/warm.js",
+              "/check.js",
+              "/manifest.webmanifest",
+              "/themes.json",
+              "/LICENSE",
+              "/THIRD_PARTY_NOTICES.md",
             ],
             (pathname) =>
               Effect.gen(function* () {
@@ -269,9 +281,9 @@ describe("web UI", () => {
           expect(dotted.status).toBe(200)
           expect(yield* Effect.promise(() => dotted.text())).toContain("embedded")
 
-          const legacy = yield* Effect.promise(() => fetch(`${origin}/assets/missing.js`))
-          expect(legacy.status).toBe(200)
-          expect(yield* Effect.promise(() => legacy.text())).toContain("embedded")
+          const missingAsset = yield* Effect.promise(() => fetch(`${origin}/assets/missing.js`))
+          expect(missingAsset.status).toBe(404)
+          expect(missingAsset.headers.get("cache-control")).toBe("no-store")
 
           const malformed = yield* Effect.promise(() =>
             new Promise<number>((resolve, reject) => {
@@ -291,5 +303,53 @@ describe("web UI", () => {
         }),
       ).pipe(Effect.provide(NodeFileSystem.layer)),
     )
+  })
+
+  test("invalidates local disk-backed ETags when Rune Web files change on disk", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "opencode-web-live-"))
+    const previous = process.env.OPENCODE_WEB_DIR
+    try {
+      await writeFile(path.join(dir, "index.html"), "<html><script type=\"module\" src=\"boot.js\"></script></html>")
+      await writeFile(path.join(dir, "boot.js"), "console.log('v1')")
+      process.env.OPENCODE_WEB_DIR = dir
+
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const transform = yield* WebUi.handler()
+            const http = yield* NodeHttpServer.make(createServer, { host: "127.0.0.1", port: 0 })
+            yield* http.serve(transform(Effect.succeed(HttpServerResponse.empty({ status: 404 }))))
+            const origin = HttpServer.formatAddress(http.address)
+
+            const first = yield* Effect.promise(() => fetch(`${origin}/boot.js`))
+            expect(first.status).toBe(200)
+            expect(yield* Effect.promise(() => first.text())).toBe("console.log('v1')")
+            const etag1 = first.headers.get("etag")
+            expect(etag1).toMatch(/^"[A-Za-z0-9_-]+"$/)
+
+            const cached = yield* Effect.promise(() =>
+              fetch(`${origin}/boot.js`, { headers: { "if-none-match": etag1! } }),
+            )
+            expect(cached.status).toBe(304)
+
+            // Rebuild writes new bytes to boot.js under the running server.
+            yield* Effect.promise(() => writeFile(path.join(dir, "boot.js"), "console.log('v2')"))
+
+            const updated = yield* Effect.promise(() =>
+              fetch(`${origin}/boot.js`, { headers: { "if-none-match": etag1! } }),
+            )
+            expect(updated.status).toBe(200)
+            expect(yield* Effect.promise(() => updated.text())).toBe("console.log('v2')")
+            const etag2 = updated.headers.get("etag")
+            expect(etag2).toMatch(/^"[A-Za-z0-9_-]+"$/)
+            expect(etag2).not.toBe(etag1)
+          }),
+        ).pipe(Effect.provide(NodeFileSystem.layer)),
+      )
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_WEB_DIR
+      else process.env.OPENCODE_WEB_DIR = previous
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

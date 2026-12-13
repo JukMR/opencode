@@ -16,13 +16,21 @@ export const load = Effect.fn("cli.app-assets.load")(function* () {
     Effect.map((module) => AppArchive.decode(module.default())),
     Effect.option,
   )
-  if (Option.isSome(embedded) && (Object.keys(embedded.value).length > 0 || !OPENCODE_LOCAL))
+  if (Option.isSome(embedded) && Object.keys(embedded.value).length > 0)
     return {
       files: lazy(embedded.value, (key) => brotliDecompressSync(embedded.value[key]!)),
       brotli: embedded.value,
+      immutable: true,
     }
-  if (!OPENCODE_LOCAL) return yield* Effect.fail(new Error("Web UI assets are missing from the CLI build"))
-  return { files: yield* sourceAssets(), brotli: undefined }
+  if (process.env.OPENCODE_WEB_DIR?.trim()) {
+    return { files: yield* sourceAssets(), brotli: undefined, immutable: false }
+  }
+  if (!OPENCODE_LOCAL) {
+    // Explicit headless binaries (`--skip-web-ui`) embed an empty archive; keep API routes working cleanly.
+    if (Option.isSome(embedded)) return { files: {} as AssetMap, brotli: undefined, immutable: true }
+    return yield* Effect.fail(new Error("Web UI assets are missing from the CLI build"))
+  }
+  return { files: yield* sourceAssets(), brotli: undefined, immutable: false }
 })
 
 const sourceAssets = Effect.fnUntraced(function* () {
